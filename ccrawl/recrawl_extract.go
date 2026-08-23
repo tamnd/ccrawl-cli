@@ -196,8 +196,17 @@ func failureMeta(err error) string {
 // it is the right trade: choosing the emptiest means a shared counter on the
 // worker path, which is the contention this whole file exists to remove, and
 // the parts write rows of the same shape and drain at the same rate.
+// The byte gate is taken before the send and given back by the writer once the
+// job is written, so what it bounds is everything between the pool and the
+// sink: the jobs sitting in the channels and the one each writer is working on.
+// Waiting on the gate is the same cost as waiting on a full channel and is
+// timed as the same phase, because from the worker's side it is one wait to
+// hand a page over and splitting it in two would only invite adding them.
 func (r *Recrawler) queue(j writeJob) {
 	start := time.Now()
+	if r.gate != nil {
+		r.gate.acquire(j.size())
+	}
 	r.wq[int(j.seq%int64(len(r.wq)))] <- j
 	r.timers.add(&r.timers.write, start)
 }

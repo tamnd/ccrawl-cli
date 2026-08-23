@@ -37,6 +37,7 @@ type recrawlRunIn struct {
 	Prefix    string        `kit:"flag" help:"file name prefix for the output files"`
 	Writers   int           `kit:"flag" help:"output files open at once, each with its own encoder (default 1)"`
 	Batch     int           `kit:"flag" help:"work items fetched between checkpoints (default 2000)"`
+	QueueMB   int64         `kit:"flag,name=queue-mb" help:"megabytes of finished work that may wait for the sink (default 128)"`
 	Shard     int           `kit:"flag" help:"which partition of the work list this process takes, 0-based"`
 	Shards    int           `kit:"flag" default:"1" help:"how many machines are splitting the work list"`
 	DNS       int           `kit:"flag,name=dns-lookups" help:"how many DNS lookups may be in flight at once (default: an eighth of --workers, 16 to 128)"`
@@ -178,6 +179,13 @@ Examples:
 		if in.Batch > 0 {
 			cfg.Batch = in.Batch
 		}
+		// The bound on what may sit between the pool and the sink. It is taken in
+		// megabytes because that is the unit the machine's free memory is read in,
+		// and it is the knob that used to be a hidden item count: a run that was
+		// killed for using 3.6 GB was never told it could not, and now it is.
+		if in.QueueMB > 0 {
+			cfg.QueueBytes = in.QueueMB << 20
+		}
 
 		// The work list is read from HuggingFace, which is a bulk host like
 		// data.commoncrawl.org, so the ordinary client and its budget are right
@@ -237,6 +245,7 @@ Examples:
 		fmt.Fprintf(os.Stderr, "recrawl run: %.1f pages a second, %s an item, %s\n",
 			t.Rate(stats.Fetched), t.PerItem().Round(time.Millisecond), t.Line())
 		fmt.Fprintln(os.Stderr, "recrawl run: "+t.FeedLine())
+		fmt.Fprintln(os.Stderr, "recrawl run: "+t.QueueLine())
 		if ck.Done {
 			fmt.Fprintln(os.Stderr, "recrawl run: the work list is finished")
 		}

@@ -61,6 +61,11 @@ type RecrawlConfig struct {
 	// only knob that trades resume granularity against checkpoint writes, and
 	// the default is a good place to leave it.
 	Batch int
+	// QueueBytes bounds how much finished work may be waiting for the sink,
+	// counted as the bodies and rendered columns it is holding. It is the run's
+	// promise about its own memory between the pool and the disk. 0 takes
+	// DefaultQueueBytes. See recrawl_queue.go.
+	QueueBytes int64
 
 	// Conns shapes the connection layer the run fetches through: how many
 	// transport shards, how many DNS lookups may be open at once, and the
@@ -135,7 +140,11 @@ type Recrawler struct {
 	// sink is not on the worker path any more.
 	wq    []chan writeJob
 	wdone chan struct{}
-	ex    *pageExtractor // nil when the run was asked not to extract
+	// gate bounds what is between the pool and the sink in bytes rather than in
+	// items, because bodies are what fill it and they are not all one size. See
+	// recrawl_queue.go for the run this was written after.
+	gate *byteGate
+	ex   *pageExtractor // nil when the run was asked not to extract
 
 	emu   sync.Mutex // the emit callback is not asked to be concurrency safe
 	pages atomic.Int64

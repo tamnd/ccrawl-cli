@@ -117,6 +117,14 @@ type RecrawlTiming struct {
 	Feed time.Duration
 	// Rows is how many items the feeder handed out.
 	Rows int64
+	// QueueCap is the bound on what may sit between the pool and the sink, in
+	// bytes, and QueueHigh is the most that ever did. The pair is what makes the
+	// bound readable: a run that never came near it was never held up by it and
+	// can be given more workers, and a run that sat against it all day is a run
+	// whose sink is the ceiling and whose workers are queueing behind memory
+	// rather than behind the network. Both are zero on a run with no sink.
+	QueueCap, QueueHigh int64
+
 	// Wall is how long the run took and Workers is how wide the pool was. The
 	// two together are the pool's capacity, which is what the phase sums are
 	// worth comparing against.
@@ -205,6 +213,22 @@ func (t RecrawlTiming) FeedLine() string {
 		share(t.Feed, t.Wall), share(t.Read, t.Feed), share(t.Hand, t.Feed), float64(t.Rows)/t.Feed.Seconds())
 }
 
+// QueueLine is what the run promised about its own memory and how close it came
+// to spending it.
+//
+// It is a line of its own for the same reason the feeder has one: it is not a
+// share of anything the other two lines are shares of. It is bytes, and the only
+// two numbers worth printing about a bound are the bound and the peak, because
+// the peak alone does not say whether the run was held back and the bound alone
+// does not say whether it mattered.
+func (t RecrawlTiming) QueueLine() string {
+	if t.QueueCap <= 0 {
+		return "write queue: unbounded"
+	}
+	return fmt.Sprintf("write queue: %s bound, %s at its highest, %.0f%% of the bound",
+		humanBytes(t.QueueCap), humanBytes(t.QueueHigh), 100*float64(t.QueueHigh)/float64(t.QueueCap))
+}
+
 // share is one duration as a percentage of another, and zero when there is
 // nothing to take a share of.
 func share(part, whole time.Duration) float64 {
@@ -240,6 +264,9 @@ func (r *Recrawler) Timing() RecrawlTiming {
 		Rows:    r.timers.rows.Load(),
 		Workers: r.cfg.Workers,
 		Writers: r.writers(),
+	}
+	if r.gate != nil {
+		t.QueueCap, t.QueueHigh = r.gate.stats()
 	}
 	switch {
 	case r.timers.wall.Load() > 0:

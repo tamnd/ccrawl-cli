@@ -955,6 +955,7 @@ ccrawl recrawl run --from open-index/ccrawl-domains --column domain --format war
 | `--prefix` | File name prefix for the output files |
 | `--writers` | Output files open at once, each with its own encoder, default `1` |
 | `--batch` | Work items fetched between checkpoints, default 2000 |
+| `--queue-mb` | Megabytes of finished work that may wait for the sink, default 128 |
 | `--shard` | Which partition of the work list this process takes, 0-based |
 | `--shards` | How many machines are splitting the work list, default `1` |
 | `--dns-lookups` | How many DNS lookups may be in flight at once, default an eighth of `--workers`, floored at 16 and capped at 128 |
@@ -1002,6 +1003,12 @@ The cost is more files of slightly uneven size and more memory held in encoder b
 Measured on the live domain list on a loaded box, where the writer was busy 88 percent of the run, going from one writer to four took it from 10.6 pages a second to 29.0 and dropped the share of the pool queueing to write from 36 percent to 13.
 Measured on the same box two hours later, where the writer was busy 65 percent, the same change was worth six percent, which is noise.
 That is the flag working correctly in both cases: it buys back time the writer was spending waiting, and a writer that was not waiting has none to give back.
+
+`--queue-mb` bounds how much finished work may be waiting for the sink, counted as the bodies and the rendered columns it is holding.
+It is in megabytes because that is the unit the machine's free memory is read in, and it is what the run is promising about its own memory between the pool and the disk.
+The bound used to be a count of items and a count cannot do the job, since a body on this corpus runs from a kilobyte to the 10 MB cap and the same 256 items is 76 MB on an average stretch and 2.5 GB on a bad one.
+A run at 288 workers and 6 writers reached 3.6 GB resident on a box with 2 GB free and was killed for it, having been told nothing about a limit it was nowhere near in items.
+The end of a run prints the bound next to the most that was ever held against it, and the pair is what makes either number readable: a peak well under the bound means the queue never made a worker wait, and a peak sitting on the bound means the sink is the ceiling, which `--writers` is for and a larger queue is not.
 
 The reason this is a separate command rather than `crawl run` with a different seed file is the frontier.
 A frontier earns its keep on a discovery crawl: the queue is not known ahead of time, outlinks arrive as the crawl goes, and a crash has to leave something resumable behind.
