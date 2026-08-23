@@ -230,6 +230,11 @@ A peak well under the bound means the queue was never the reason a worker waited
 A peak sitting on the bound means the sink is the ceiling and the workers are queueing behind memory rather than behind the network, which is what `--writers` is for and not what a larger queue is for.
 Raising the bound in that second case buys a longer wait and the same rate.
 
+When the queue line and the timing line have both been read and the answer is still a phase rather than a knob, `--profile-dir` and `--profile-name` write a CPU profile and a heap profile for the run.
+Give the two runs being compared different names and diff them with `go tool pprof -base first.cpu.pprof second.cpu.pprof`, because a change is worth judging on the difference it made and not on either profile alone.
+The heap profile is the one to reach for when a run is using more memory than the queue bound explains, which is most of the time: the queue is bounded and the encoder buffers are not, and a shard buffers until it is sealed.
+Profiling is off unless asked for and no unit sets it, since it costs a few percent and writes tens of megabytes.
+
 So the width has to be set against the memory the box actually has at the moment, and that means checking `free -g` before raising `CCRAWL_WORKERS` rather than copying a number from another machine.
 `install.sh` writes a `MemoryHigh` of 70 percent of installed RAM into a drop-in per machine.
 `MemoryHigh` throttles rather than kills, which is the right end for a crawler: a run that slows down is one that carries on, and a run that is OOM killed repeats its batch and may do it again.

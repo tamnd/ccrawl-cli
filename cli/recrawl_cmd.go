@@ -42,6 +42,8 @@ type recrawlRunIn struct {
 	Shards    int           `kit:"flag" default:"1" help:"how many machines are splitting the work list"`
 	DNS       int           `kit:"flag,name=dns-lookups" help:"how many DNS lookups may be in flight at once (default: an eighth of --workers, 16 to 128)"`
 	RobotsTO  time.Duration `kit:"flag,name=robots-timeout" help:"budget for one host's robots.txt fetch (default 10s)"`
+	ProfDir   string        `kit:"flag,name=profile-dir" help:"write a CPU and a heap profile into this directory (off by default)"`
+	ProfName  string        `kit:"flag,name=profile-name" help:"name the profile files, so two runs can be told apart and diffed"`
 }
 
 // datasetShorthand maps the two names anybody running the fleet will type onto
@@ -209,10 +211,24 @@ Examples:
 		sp := ccrawl.StartStreamProgress(rep, "pages", int(cfg.MaxPages), 0)
 		defer sp.Stop()
 
+		// Profiling wraps the run and nothing else. Setting up the work list is
+		// a few HuggingFace requests and a Parquet open, which is not what
+		// anybody profiling a crawler is asking about, and leaving it in makes
+		// the two runs being diffed differ by however long the hub took that
+		// morning.
+		prof, err := startProfile(in.ProfDir, in.ProfName)
+		if err != nil {
+			return err
+		}
+
 		stats, runErr := r.Run(ctx, func(p ccrawl.CrawlPage) error {
 			sp.Add(1, 1, int64(p.BodySize))
 			return emit(p)
 		})
+		// Stopped here rather than deferred, so the heap profile is taken while
+		// the encoders still hold their buffers. A profile written after the
+		// sink has been closed has already lost the largest thing in the run.
+		profLine := prof.stop()
 		ck := r.Checkpoint()
 		fmt.Fprintf(os.Stderr,
 			"recrawl run: %d fetched, %d failed, %d disallowed, %s, %d %s files, at part %d row %d\n",
@@ -246,6 +262,9 @@ Examples:
 			t.Rate(stats.Fetched), t.PerItem().Round(time.Millisecond), t.Line())
 		fmt.Fprintln(os.Stderr, "recrawl run: "+t.FeedLine())
 		fmt.Fprintln(os.Stderr, "recrawl run: "+t.QueueLine())
+		if profLine != "" {
+			fmt.Fprintln(os.Stderr, "recrawl run: "+profLine)
+		}
 		if ck.Done {
 			fmt.Fprintln(os.Stderr, "recrawl run: the work list is finished")
 		}
