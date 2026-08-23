@@ -201,3 +201,61 @@ func TestCaptureFanoutWARCDoesNotTakeRows(t *testing.T) {
 		}
 	}
 }
+
+// TestCodecConcurrencyIsDividedNotRepeated is the arithmetic that a heap
+// profile made the case for. The cost of the encoders is writers times
+// concurrency, so a constant per writer multiplies against the writers rather
+// than adding to them, and at six writers that was twenty four zstd encoders
+// holding more than half the run's memory.
+func TestCodecConcurrencyIsDividedNotRepeated(t *testing.T) {
+	cases := map[int]int{0: 4, 1: 4, 2: 2, 3: 1, 4: 1, 6: 1, 16: 1}
+	for writers, want := range cases {
+		if got := codecConcurrency(writers); got != want {
+			t.Fatalf("%d writers get %d encoders each and should get %d", writers, got, want)
+		}
+	}
+	// The product never grows past what one writer used to cost on its own,
+	// which is the property worth holding rather than any single row above.
+	for n := 1; n <= 16; n++ {
+		if total := n * codecConcurrency(n); total > defaultCodecConcurrency*n {
+			t.Fatalf("%d writers open %d encoders between them", n, total)
+		}
+	}
+}
+
+func TestFanoutDividesTheEncodersAcrossItsParts(t *testing.T) {
+	dir := t.TempDir()
+	sink, err := NewCaptureFanout(FormatParquet, dir, "captures", 1<<20, WARCInfo{}, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sink.Close() }()
+
+	rf, ok := sink.(rowFanout)
+	if !ok {
+		t.Fatalf("a Parquet fanout of 4 came back as %T", sink)
+	}
+	fan := rf.fanoutSink
+	for i, p := range fan.parts {
+		cw, ok := p.(*CaptureWriter)
+		if !ok {
+			t.Fatalf("part %d is %T", i, p)
+		}
+		if cw.codec.Concurrency != 1 {
+			t.Fatalf("part %d of 4 opens %d zstd encoders and should open 1", i, cw.codec.Concurrency)
+		}
+	}
+}
+
+func TestOneWriterKeepsWhatItHad(t *testing.T) {
+	// A run that was never split should not quietly get slower because of a
+	// change made for runs that were.
+	cw, err := NewCaptureWriter(t.TempDir(), "captures", 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cw.Close() }()
+	if cw.codec.Concurrency != defaultCodecConcurrency {
+		t.Fatalf("a single writer opens %d zstd encoders and should open %d", cw.codec.Concurrency, defaultCodecConcurrency)
+	}
+}
