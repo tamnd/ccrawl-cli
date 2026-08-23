@@ -219,6 +219,17 @@ The rule of thumb between the two ends is roughly 15 to 20 MB of resident memory
 It is a rule of thumb and not a formula: it is fitted to a handful of points on one corpus, and the page sizes on a different slice of the work list would move it.
 Use it to pick a starting width and then watch the run rather than trusting the arithmetic.
 
+The queue between the pool and the sink is the part of that memory a run can say a number about, and `--queue-mb` is the number.
+It defaults to 128 MB, which is about four hundred average pages of this corpus and more slack than a pool of any width needs to ride out a burst.
+It used to be a count of items with a comment beside it saying that a page averages 300 KB, which is a way of admitting that what it meant to bound was bytes, and a count cannot do that when a body runs from a kilobyte to the 10 MB cap.
+The run that made the case for changing it reached 3.6 GB resident on server2 at 288 workers and 6 writers, on a box with 2 GB free, and was killed along with two of another tenant's processes.
+Nothing in the settings had said that would happen because the settings were counting the wrong thing.
+
+The queue line at the end of a run reports the bound and the most that was ever held against it, and the two are only useful together.
+A peak well under the bound means the queue was never the reason a worker waited, and the pool can be given more workers.
+A peak sitting on the bound means the sink is the ceiling and the workers are queueing behind memory rather than behind the network, which is what `--writers` is for and not what a larger queue is for.
+Raising the bound in that second case buys a longer wait and the same rate.
+
 So the width has to be set against the memory the box actually has at the moment, and that means checking `free -g` before raising `CCRAWL_WORKERS` rather than copying a number from another machine.
 `install.sh` writes a `MemoryHigh` of 70 percent of installed RAM into a drop-in per machine.
 `MemoryHigh` throttles rather than kills, which is the right end for a crawler: a run that slows down is one that carries on, and a run that is OOM killed repeats its batch and may do it again.

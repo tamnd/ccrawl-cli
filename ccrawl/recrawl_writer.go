@@ -68,6 +68,16 @@ func (r *Recrawler) startWriter(fl *flight, errs chan<- error, stop func()) {
 	// faster sink and not a longer queue. It is also part of what a kill replays,
 	// see replayBound.
 	depth := max(1, min(r.cfg.Workers, writeQueueDepth)/n)
+	// The byte gate is the real bound and the channel depth is now only the
+	// handoff, so the gate is what a run should be tuned with. Both are kept:
+	// the channel still has to be long enough that a burst of tiny pages does
+	// not queue behind itself for no reason, and the gate does not care how many
+	// jobs its bytes are spread across.
+	budget := r.cfg.QueueBytes
+	if budget <= 0 {
+		budget = DefaultQueueBytes
+	}
+	r.gate = newByteGate(budget)
 	r.wq = make([]chan writeJob, n)
 	r.wdone = make(chan struct{})
 	var wg sync.WaitGroup
@@ -77,6 +87,12 @@ func (r *Recrawler) startWriter(fl *flight, errs chan<- error, stop func()) {
 		go func(i int, q chan writeJob) {
 			defer wg.Done()
 			for j := range q {
+				// Released on the way out whatever happens, including the error
+				// path below, which keeps taking jobs it will not write. A
+				// writer that stopped releasing there would leave the pool
+				// blocked on a gate that nobody is ever going to open, and the
+				// run would hang rather than report the error it already has.
+				n := j.size()
 				start := time.Now()
 				var err error
 				switch {
@@ -92,6 +108,9 @@ func (r *Recrawler) startWriter(fl *flight, errs chan<- error, stop func()) {
 					r.wmu.Unlock()
 				}
 				r.timers.add(&r.timers.sink, start)
+				if r.gate != nil {
+					r.gate.release(n)
+				}
 				if err != nil {
 					select {
 					case errs <- fmt.Errorf("write capture: %w", err):
@@ -143,8 +162,14 @@ func (r *Recrawler) stopWriter() {
 }
 
 // writeQueueDepth is how many finished captures may wait for the sink, across
-// all of its parts, capped because the queue is bodies in memory and a page
-// averages 300 KB.
+// all of its parts.
+//
+// It used to be the memory bound and it is not any more, since a count of items
+// cannot bound bytes when a body runs from a kilobyte to ten megabytes. The byte
+// gate does that now. What is left here is the handoff: enough slots that a
+// burst of small pages arriving together does not queue behind itself while the
+// gate has room to spare, and few enough that the replay a kill costs stays
+// small. Both of those are counts, so this stays a count.
 const writeQueueDepth = 256
 
 // maxWriters is the most sink parts a run will open. It is not a measured
