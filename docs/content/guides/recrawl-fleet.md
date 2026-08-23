@@ -235,6 +235,12 @@ Give the two runs being compared different names and diff them with `go tool ppr
 The heap profile is the one to reach for when a run is using more memory than the queue bound explains, which is most of the time: the queue is bounded and the encoder buffers are not, and a shard buffers until it is sealed.
 Profiling is off unless asked for and no unit sets it, since it costs a few percent and writes tens of megabytes.
 
+The first thing that profile found is worth knowing before setting `CCRAWL_WRITERS`.
+A heap profile of a 96 worker run showed 750 MB in use with 54 percent of it inside zstd, against 124 MB of Parquet column buffers and 136 MB of response bodies.
+zstd holds that state per concurrent encoder, every writer used to open four of them, so the encoders were writers times four rather than four in total, and at six writers that is twenty four of them holding somewhere over a gigabyte before a single page is in a buffer.
+The encoders are divided across the writers now, so the product stays where it was at one writer and raising `CCRAWL_WRITERS` costs the column buffers and not the compressor as well.
+The memory table further down was measured before that change and is the pessimistic reading of what a wide run costs.
+
 So the width has to be set against the memory the box actually has at the moment, and that means checking `free -g` before raising `CCRAWL_WORKERS` rather than copying a number from another machine.
 `install.sh` writes a `MemoryHigh` of 70 percent of installed RAM into a drop-in per machine.
 `MemoryHigh` throttles rather than kills, which is the right end for a crawler: a run that slows down is one that carries on, and a run that is OOM killed repeats its batch and may do it again.

@@ -231,6 +231,60 @@ type CaptureWriter struct {
 	tmp, path string
 }
 
+// Where the memory of a wide run actually is.
+//
+// A heap profile of a 96 worker run on server2, taken while the encoders still
+// held their buffers, says 750 MB in use and puts 54 percent of it inside zstd:
+// 304 MB in ensureHist, 98 MB in encoderOptions.encoder and 5 MB in blockEnc,
+// against 124 MB of Parquet column buffers and 136 MB of response bodies. That
+// is not the queue, which the same run reported peaking at 25.7 MB of its 134.2
+// MB bound, and it is not the rows.
+//
+// zstd allocates that state per concurrent encoder, and the codec asked for
+// four of them, and every writer has its own codec. So the encoder state is
+// writers times concurrency, and at 6 writers that is 24 encoders holding
+// something like 1.2 GB before a single page is in a buffer. It is most of what
+// killed the 288 worker run.
+//
+// The concurrency was worth having when there was one writer, since it is the
+// only parallelism a single encoder has. It stopped being worth having when
+// --writers arrived, because the parts already compress in parallel and this
+// multiplies against them rather than adding to them. So it is divided by the
+// writer count now, and a run with one writer keeps exactly what it had.
+
+// defaultCodecConcurrency is what a single writer uses, and it is the number
+// that was there before the writers were split out.
+const defaultCodecConcurrency = 4
+
+// codecConcurrency is how many zstd encoders one part opens when the run has n
+// parts. It is a division rather than a cap because the cost is the product:
+// four encoders across six writers is the same twenty four states whatever any
+// single writer thinks it is doing, and the machine has six cores.
+//
+// It floors at one rather than at zero, since a codec with no encoders does not
+// compress, and one encoder per part at six parts is still six going at once.
+func codecConcurrency(n int) int {
+	if n < 1 {
+		n = 1
+	}
+	return max(1, defaultCodecConcurrency/n)
+}
+
+// SetCodecConcurrency sets how many zstd encoders this writer opens.
+//
+// It is a setter rather than a constructor argument because the only caller
+// that knows the answer is the fanout, which is two layers above the
+// constructor, and threading it down would put a number that means nothing to
+// them through NewCaptureSink and NewCaptureFanout. It has to be called before
+// the first row, since the codec is handed to the encoder when a shard opens,
+// and the fanout calls it while it is still building.
+func (w *CaptureWriter) SetCodecConcurrency(n int) {
+	if n < 1 {
+		n = 1
+	}
+	w.codec.Concurrency = uint(n)
+}
+
 // NewCaptureWriter builds a writer over dir. A non-positive target size means
 // one shard that never rotates, which is for a small run and wrong for a large
 // one.
@@ -248,7 +302,7 @@ func NewCaptureWriter(dir, prefix string, target int64) (*CaptureWriter, error) 
 		target:    target,
 		// BetterCompression is around zstd level 7. It is a large ratio gain over
 		// the default and still far faster than the network feeding it.
-		codec: &zstd.Codec{Level: zstd.SpeedBetterCompression, Concurrency: 4},
+		codec: &zstd.Codec{Level: zstd.SpeedBetterCompression, Concurrency: defaultCodecConcurrency},
 	}
 	cw.buf = make([]Capture, 0, cw.batchRows)
 	return cw, nil

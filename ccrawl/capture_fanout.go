@@ -67,6 +67,14 @@ func NewCaptureFanout(f CaptureFormat, dir, prefix string, shardSize int64, info
 			}
 			return nil, err
 		}
+		// The parts already compress in parallel, so the encoders inside each of
+		// them are divided by how many parts there are. Four each across six
+		// parts is twenty four zstd encoders, and a heap profile puts more than
+		// half a run's memory in their history buffers. A WARC part has no codec
+		// and ignores this.
+		if cw, ok := p.(*CaptureWriter); ok {
+			cw.SetCodecConcurrency(codecConcurrency(n))
+		}
 		fan.parts = append(fan.parts, p)
 		r, ok := p.(captureRowSink)
 		if !ok {
