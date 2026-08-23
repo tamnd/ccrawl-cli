@@ -960,6 +960,8 @@ ccrawl recrawl run --from open-index/ccrawl-domains --column domain --format war
 | `--shards` | How many machines are splitting the work list, default `1` |
 | `--dns-lookups` | How many DNS lookups may be in flight at once, default an eighth of `--workers`, floored at 16 and capped at 128 |
 | `--robots-timeout` | Budget for one host's robots.txt fetch, retries included, default `10s` |
+| `--profile-dir` | Write a CPU and a heap profile into this directory, off by default |
+| `--profile-name` | Name the profile files, so two runs can be told apart and diffed |
 
 robots.txt is not checked on a recrawl unless `--robots` is given, and this is the one default in the tool that is worth reading twice.
 On a link crawl the frontier keeps coming back to hosts it already knows, so the check is paid once per host and amortised over every page that host gives up.
@@ -1009,6 +1011,13 @@ It is in megabytes because that is the unit the machine's free memory is read in
 The bound used to be a count of items and a count cannot do the job, since a body on this corpus runs from a kilobyte to the 10 MB cap and the same 256 items is 76 MB on an average stretch and 2.5 GB on a bad one.
 A run at 288 workers and 6 writers reached 3.6 GB resident on a box with 2 GB free and was killed for it, having been told nothing about a limit it was nowhere near in items.
 The end of a run prints the bound next to the most that was ever held against it, and the pair is what makes either number readable: a peak well under the bound means the queue never made a worker wait, and a peak sitting on the bound means the sink is the ceiling, which `--writers` is for and a larger queue is not.
+
+`--profile-dir` writes a CPU profile and a heap profile for the run, and `--profile-name` decides what they are called.
+The timing line answers which phase of the pool held the time, which is the right first question and stops being enough as soon as the answer is a phase rather than a knob.
+A pool spending 55 percent of itself extracting says extraction is the cost and does not say which of the passes inside it is, and a run holding 4.5 GB resident says nothing at all about where, because the timing line does not measure memory.
+The name matters because `go tool pprof -base` diffs two profiles and a diff is what a change is worth judging on, so two runs being compared have to be told apart on disk rather than overwriting each other.
+Profiling costs a few percent and writes tens of megabytes, so it is off unless asked for and no fleet unit sets it.
+The heap profile is taken as soon as the run stops and before anything is closed, since the encoders hold their buffers until a shard is sealed and a profile written after that has lost the largest thing in the run.
 
 The reason this is a separate command rather than `crawl run` with a different seed file is the frontier.
 A frontier earns its keep on a discovery crawl: the queue is not known ahead of time, outlinks arrive as the crawl goes, and a crash has to leave something resumable behind.
