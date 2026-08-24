@@ -241,6 +241,12 @@ zstd holds that state per concurrent encoder, every writer used to open four of 
 The encoders are divided across the writers now, so the product stays where it was at one writer and raising `CCRAWL_WRITERS` costs the column buffers and not the compressor as well.
 The memory table further down was measured before that change and is the pessimistic reading of what a wide run costs.
 
+The second thing the profile found was a row count in the same job a byte bound should have had, one layer further in.
+A writer holds a batch of rows before it hands them to the encoder, that batch used to be 500 rows and nothing else, and 500 rows of the URL corpus is about 72 MB, so three writers sat on 217 MB of bodies waiting to reach a count.
+Bodies carried their own slack on top of that, because a buffer that grows by doubling keeps an array up to twice the length of what it read and that array travels into the row, the queue and the batch.
+A batch now hands over on whichever of the count or 16 MB fills first, a body is sized from Content-Length where the far end gives one, and a body left holding real slack is copied to its own length before it goes anywhere.
+On server2 at 96 workers and 3 writers that took `bytes.growSlice` from 222 MB to 1 MB, in use heap from 493 MB to 136 MB, and peak resident from 1.69 GB to 0.85 GB.
+
 So the width has to be set against the memory the box actually has at the moment, and that means checking `free -g` before raising `CCRAWL_WORKERS` rather than copying a number from another machine.
 `install.sh` writes a `MemoryHigh` of 70 percent of installed RAM into a drop-in per machine.
 `MemoryHigh` throttles rather than kills, which is the right end for a crawler: a run that slows down is one that carries on, and a run that is OOM killed repeats its batch and may do it again.

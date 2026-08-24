@@ -223,6 +223,7 @@ type CaptureWriter struct {
 	w           *parquet.GenericWriter[Capture]
 	buf         []Capture
 	accumulated int64 // uncompressed payload in the open shard
+	batchBytes  int64 // uncompressed payload in the batch not yet handed over
 	shardRows   int   // rows in the open shard, buffered ones included
 	rows        int
 	files       []string
@@ -255,6 +256,23 @@ type CaptureWriter struct {
 // defaultCodecConcurrency is what a single writer uses, and it is the number
 // that was there before the writers were split out.
 const defaultCodecConcurrency = 4
+
+// maxBatchBytes is how much a writer may hold in rows it has not handed to the
+// encoder yet.
+//
+// The batch used to be 500 rows and nothing else, which is the same mistake the
+// write queue was making: a count cannot bound bytes when a body runs from a
+// kilobyte to the 10 MB cap. 500 rows of the URL corpus is about 72 MB, so
+// three writers were holding 217 MB of bodies waiting to reach a row count, and
+// the heap profile that found the zstd encoders put that second on the list
+// under bytes.growSlice.
+//
+// 16 MB is about 110 average pages of this corpus, which is still a batch worth
+// handing a columnar encoder, and it is a seventh of what the row count was
+// holding. The row count stays as the other half of the pair, because a run
+// over a corpus of tiny pages wants to hand over on the count rather than sit
+// on ten thousand rows waiting to reach a byte figure.
+const maxBatchBytes int64 = 16 << 20
 
 // codecConcurrency is how many zstd encoders one part opens when the run has n
 // parts. It is a division rather than a cap because the cost is the product:
@@ -354,11 +372,18 @@ func (w *CaptureWriter) Write(c Capture) error {
 			return err
 		}
 	}
+	n := approxCaptureBytes(c)
 	w.buf = append(w.buf, c)
 	w.rows++
 	w.shardRows++
-	w.accumulated += approxCaptureBytes(c)
-	if len(w.buf) < cap(w.buf) {
+	w.accumulated += n
+	w.batchBytes += n
+	// Whichever fills first. The count is what a Parquet writer wants to be
+	// handed at once and the bytes are what the machine has to hold while it
+	// waits, and on this corpus those two are nowhere near each other: 500 rows
+	// of the URL list is 72 MB, so three writers were sitting on 217 MB of
+	// bodies waiting to reach a row count. See maxBatchBytes.
+	if len(w.buf) < cap(w.buf) && w.batchBytes < maxBatchBytes {
 		return nil
 	}
 	return w.flushBatch()
@@ -436,7 +461,14 @@ func (w *CaptureWriter) flushBatch() error {
 	if _, err := w.w.Write(w.buf); err != nil {
 		return err
 	}
+	// Cleared rather than truncated, since the slice keeps its backing array and
+	// a stale Capture in it keeps a body alive that nobody is going to write.
+	// The whole point of flushing on bytes is to stop holding those, and a
+	// buffer that lets go of the rows but not the bodies would flush on schedule
+	// and free nothing.
+	clear(w.buf)
 	w.buf = w.buf[:0]
+	w.batchBytes = 0
 	return nil
 }
 
