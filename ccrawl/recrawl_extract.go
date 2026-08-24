@@ -3,6 +3,7 @@ package ccrawl
 import (
 	"encoding/json"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -114,32 +115,26 @@ type captureRowSink interface {
 	Write(Capture) error
 }
 
-// writeCapture renders one fetch and hands it to the writer goroutine.
+// writeCapture hands one fetch on to whatever comes next.
 //
-// The rendering stays here, in the worker, and does not travel with the job.
-// That is the whole point of doing it on this side: rendering is the one phase
-// that is CPU rather than network, so 256 workers doing it in the gaps their
-// fetches leave is parallel, and one writer doing it is a queue with a hundred
-// milliseconds of HTML parsing in it. What goes over the channel is a finished
-// row.
+// A run that renders sends it to the extract pool and a run that does not sends
+// it straight to the writer, and either way the worker's part is a channel send
+// and a wait on a byte gate. Rendering used to happen right here, in the fetch
+// worker, and recrawl_render.go has the argument for why it moved and what it
+// cost to leave it.
 //
-// The write timer now covers the handoff rather than the sink. Usually that is
-// nothing at all, and when it is not, it is the sink falling behind the pool and
-// the queue backing up into the workers, which is exactly the moment worth
-// seeing. The sink's own time is counted separately, on the timing line, because
-// it belongs to one goroutine and not to the pool.
+// The write timer covers the handoff rather than the sink. Usually that is
+// nothing at all, and when it is not, it is the stage after this one falling
+// behind the pool and its queue backing up into the workers, which is exactly
+// the moment worth seeing. The sink's own time and the extract pool's own time
+// are counted separately, because they belong to their own goroutines and not to
+// the pool.
 func (r *Recrawler) writeCapture(res *CrawlResult, seq int64) {
-	j := writeJob{seq: seq}
-	if r.rows != nil && r.ex != nil {
-		start := time.Now()
-		c := NewCapture(res)
-		r.ex.fill(&c)
-		r.timers.add(&r.timers.extract, start)
-		j.row, j.rows = c, true
-	} else {
-		j.res = res
+	if r.rq != nil {
+		r.render(res, seq)
+		return
 	}
-	r.queue(j)
+	r.queue(writeJob{res: res, seq: seq}, &r.timers.write)
 }
 
 // writeFailure records a fetch that never produced a response.
@@ -168,7 +163,7 @@ func (r *Recrawler) writeFailure(url string, err error, dur time.Duration, seq i
 		Error:      crawlErrClass(err).String(),
 		MetaJSON:   failureMeta(err),
 	}
-	r.queue(writeJob{row: c, rows: true, seq: seq})
+	r.queue(writeJob{row: c, rows: true, seq: seq}, &r.timers.write)
 }
 
 // failureMeta carries the original error text beside the classified row.
@@ -197,16 +192,20 @@ func failureMeta(err error) string {
 // worker path, which is the contention this whole file exists to remove, and
 // the parts write rows of the same shape and drain at the same rate.
 // The byte gate is taken before the send and given back by the writer once the
-// job is written, so what it bounds is everything between the pool and the
-// sink: the jobs sitting in the channels and the one each writer is working on.
+// job is written, so what it bounds is everything between here and the sink:
+// the jobs sitting in the channels and the one each writer is working on.
 // Waiting on the gate is the same cost as waiting on a full channel and is
-// timed as the same phase, because from the worker's side it is one wait to
+// timed as the same phase, because from the caller's side it is one wait to
 // hand a page over and splitting it in two would only invite adding them.
-func (r *Recrawler) queue(j writeJob) {
+//
+// The timer is passed in because there are two callers with two clocks. A fetch
+// worker calling this is spending pool time, and a renderer calling it is
+// spending the extract pool's time, and those are shares of different things.
+func (r *Recrawler) queue(j writeJob, c *atomic.Int64) {
 	start := time.Now()
 	if r.gate != nil {
 		r.gate.acquire(j.size())
 	}
 	r.wq[int(j.seq%int64(len(r.wq)))] <- j
-	r.timers.add(&r.timers.write, start)
+	r.timers.add(c, start)
 }

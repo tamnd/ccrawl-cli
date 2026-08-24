@@ -86,6 +86,11 @@ Workers is also what decides the memory, so read the memory section before raisi
 Raise it only when a run reports the writer busy in the high eighties.
 At four writers the share drops to about a third each, and the page rate moves by a few percent, so it is headroom rather than speed.
 
+`--extractors` is how wide the extract pool is, and it is a separate number from the workers on purpose.
+Fetching waits on the far end, so it wants to be hundreds wide and costs almost nothing while it waits, and rendering waits on nothing at all.
+The default is four times the core count, which is not the number you would guess, and the section below has the runs it came from.
+There is no env variable for it because the default is right on both machines and the flag is for the day it is not.
+
 `CCRAWL_DNS_LOOKUPS` bounds the lookups in flight.
 Every row of a domain corpus is a name nobody has looked up yet, so DNS is a per page cost there rather than a detail of the fetch.
 The end of a run prints the peak against the bound.
@@ -190,6 +195,72 @@ Measured on server3 against the live URL list, with the domain run going on the 
 The rate follows the worker count because the worker count is what the buffer reads ahead for, and each worker holding its own host is what turns the one request per second per host into one request per second per worker.
 It stops following it somewhere before 256, where the box runs out of whatever it runs out of first, and 256 workers on the URL list also halved the domain run beside it.
 96 is where server3 is left, as the most rate per unit of memory rather than the most rate.
+
+## Three stages, three widths
+
+A recrawl does three jobs and they answer to three different limits.
+Fetching waits on the far end and wants to be hundreds wide.
+Rendering a page into text and Markdown waits on nothing at all and wants to be about as wide as there are cores, because past that it is only competing with itself.
+Encoding and compressing Parquet is a third again.
+
+For a long time the first two shared a pool, and the note at the top of `recrawl_extract.go` makes the case for that: the run is network bound, a worker is waiting on a socket most of the time, and rendering fits in the gap the fetches leave.
+That was true when it was written and it stopped being true as the pool got wider.
+Measured on server2 at 96 workers, a run with rendering inline reported fetching at 44 percent of the pool and extracting at 27, which is 27 percent of ninety six workers spent on a job six cores can do.
+The pool was not wide, it was blocked, and there was no way to tell the two widths apart because there was only one of them.
+
+So a fetch worker now hands the response over and goes back to the network, and a pool sized from the core count renders.
+`--extractors` is the width of that pool and the summary gains a line about it:
+
+```
+recrawl run: extract pool: 6 wide, rendering 71% of it, waiting for the sink 4%, idle 25%
+```
+
+Read it the same way as the writer share and not the same way as the worker line, because it is a share of its own width times the wall clock rather than of the fetch pool's.
+Rendering near the whole pool is an extract pool that is the constraint and wants more of the machine.
+Waiting for the sink large is an extract pool that is keeping up and queueing behind the writers, which is what `CCRAWL_WRITERS` is for and not what a wider extract pool is for.
+Both small is a pool with room to spare, and then the worker line is the one to read.
+
+The worker line no longer has an extracting share, for the same reason.
+It used to, when rendering was worker time, and leaving it there would report fetch workers busy with work no fetch worker did.
+
+### How wide the extract pool wants to be
+
+The core count is the obvious answer and it is wrong, by a lot.
+
+Measured on server2, 96 workers, 3 writers, 15000 pages of the URL list with extraction on.
+Two sweeps in two different windows, each one bracketed by the same width run twice, since this box's load moves on its own and only the ordering inside a sweep is comparable:
+
+| extractors | rate | rendering | waiting for the sink |
+|---|---|---|---|
+| 6, the core count | 32.5 then 31.2 | 86% | 10% |
+| 12 | 35.2 | 74% | 21% |
+| 24 | 40.3 | 65% | 26% |
+
+| extractors | rate | rendering | waiting for the sink |
+|---|---|---|---|
+| 24 | 30.9 then 30.3 | 68% then 65% | 27% then 32% |
+| 48 | 33.3 | 54% | 37% |
+| 96 | 33.8 | 39% | 46% |
+
+The second window is slower than the first at the same width, which is what the brackets are there to show, and in both of them wider is faster.
+
+The reason is that these are shared machines.
+Our runnable goroutines are what win a share of the cores against the other tenants, and a pool of six on a box with a load average of twelve gets a sixth of the machine however much work it is holding.
+A pool sized from `nproc` is sized for a machine we do not have.
+
+It flattens between 48 and 96, and the reason it flattens is in the same two lines: rendering falls to 39 percent while waiting for the sink climbs to 46 and the writers reach 61 percent busy.
+Past that width the extract pool is not the constraint any more and the answer is `CCRAWL_WRITERS`.
+Four times the cores is 24 on server2 and 32 on server3, which is near where that handover happens on both.
+
+There are two queues now rather than one, so there are two byte bounds, and `--queue-mb` is split between them:
+
+```
+recrawl run: extract queue: 67.1 MB bound, 12.4 MB at its highest, 18% of the bound, write queue: 67.1 MB bound, 20.1 MB at its highest, 30% of the bound
+```
+
+The split is why the figure is halved rather than each stage getting the whole number.
+What `--queue-mb` promises is what the run holds between the fetches and the disk, and a run holding that much in two places would cost twice what it said.
+A run that is not rendering has one queue and it gets the whole budget.
 
 ## Memory is the binding constraint, not CPU
 

@@ -81,6 +81,13 @@ type RecrawlConfig struct {
 	// Extractor names the engine, empty for the default. It only matters when
 	// Extract is on.
 	Extractor string
+	// Extractors is how wide the extract pool is, and it is a separate number
+	// from Workers because it answers to a different limit. Fetching waits on
+	// the far end and wants to be hundreds wide. Rendering waits on nothing and
+	// wants to be about as wide as there are cores, since past that it is only
+	// competing with itself and with the fetches. 0 takes the core count. See
+	// recrawl_render.go.
+	Extractors int
 
 	Crawl CrawlConfig
 	Info  WARCInfo
@@ -140,11 +147,20 @@ type Recrawler struct {
 	// sink is not on the worker path any more.
 	wq    []chan writeJob
 	wdone chan struct{}
+	// rq carries fetched pages to the extract pool and rdone closes when it has
+	// drained. It is nil on a run that is not rendering, which then hands
+	// straight from the fetch worker to the writer the way it always did. See
+	// recrawl_render.go.
+	rq    chan renderJob
+	rdone chan struct{}
 	// gate bounds what is between the pool and the sink in bytes rather than in
-	// items, because bodies are what fill it and they are not all one size. See
-	// recrawl_queue.go for the run this was written after.
-	gate *byteGate
-	ex   *pageExtractor // nil when the run was asked not to extract
+	// items, because bodies are what fill it and they are not all one size, and
+	// rgate does the same for what is between the fetch pool and the extract
+	// pool. Two stages, two bounds. See recrawl_queue.go for the run this was
+	// written after.
+	gate  *byteGate
+	rgate *byteGate
+	ex    *pageExtractor // nil when the run was asked not to extract
 
 	emu   sync.Mutex // the emit callback is not asked to be concurrency safe
 	pages atomic.Int64
@@ -328,7 +344,21 @@ func (r *Recrawler) Run(ctx context.Context, emit func(CrawlPage) error) (CrawlS
 	// The sink runs in its own goroutine for the whole run, so a worker's part
 	// in writing a page is a channel send. See recrawl_writer.go.
 	errs := make(chan error, r.cfg.Workers)
-	r.startWriter(fl, errs, stop)
+	// One promise, split across the stages that make it. --queue-mb is what the
+	// run says it will hold between the fetches and the disk, and a rendering run
+	// holds that in two places rather than one, so each gets half rather than each
+	// getting the whole figure and the run quietly costing twice what it said.
+	budget := r.cfg.QueueBytes
+	if budget <= 0 {
+		budget = DefaultQueueBytes
+	}
+	render := int64(0)
+	if r.rendering() {
+		render = budget / 2
+		budget -= render
+	}
+	r.startWriter(fl, errs, stop, budget)
+	r.startRenderers(render)
 	// The buffer is what keeps the pool fed while this goroutine is reading the
 	// next window out of Parquet over the network, which is the other way a pool
 	// goes idle with work left to do. One item per worker covers that and no more
@@ -393,8 +423,13 @@ func (r *Recrawler) Run(ctx context.Context, emit func(CrawlPage) error) (CrawlS
 	feedErr := r.feed(ctx, fl, work, full)
 	close(work)
 	wg.Wait()
-	// The pool has stopped, so nothing more can be queued, and the rows already
-	// queued reach the sink before the run seals its output.
+	// Stopped in the order the work moves through them, so each stage is closed
+	// only once the one feeding it has drained. The fetch pool has stopped, so
+	// nothing more can reach the extract pool; the extract pool then drains, so
+	// nothing more can reach the sink; and the sink drains before the run seals
+	// its output. Closing them the other way round would close a channel a
+	// renderer is still sending into.
+	r.stopRenderers()
 	r.stopWriter()
 	close(errs)
 

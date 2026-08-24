@@ -32,7 +32,13 @@ type recrawlTimers struct {
 	// is idle wants a wider writer, and a pool queueing to reach a sink that is
 	// busy every second of the run wants a faster one, and the two look identical
 	// from the workers' side.
-	sink  atomic.Int64
+	sink atomic.Int64
+	// block is the extract pool's own time waiting to hand a rendered row to the
+	// sink, which is the same thing write is for the fetch pool and a share of a
+	// different clock. It is the number that separates an extract pool that is
+	// short of cores from one that is simply queueing behind the writers, and
+	// from the fetch pool's side those two look identical.
+	block atomic.Int64
 	items atomic.Int64
 	wall  atomic.Int64
 
@@ -77,14 +83,21 @@ type RecrawlTiming struct {
 	Clock time.Duration
 	// Fetch is time in the page request itself, connect and body included.
 	Fetch time.Duration
-	// Extract is time turning the page into text and Markdown. It is the only
-	// phase that is CPU rather than network, so it is the only one that competes
-	// with the machine rather than with the far end, and the one to watch when a
-	// run stops scaling with workers.
+	// Extract is time turning pages into text and Markdown, summed over the
+	// extract pool. It is not worker time and is not part of Busy, because the
+	// pool it belongs to is a different width against the same wall clock, and
+	// adding a share of six goroutines to a share of ninety six gives a number
+	// that means nothing.
 	Extract time.Duration
-	// Write is time the workers spent handing captures to the writer. It is
-	// normally close to nothing, and when it is not, the sink has fallen behind
-	// the pool and the queue between them has backed up.
+	// Block is the extract pool's time waiting to hand a finished row to the
+	// sink, which is a share of the extract pool the same way Extract is.
+	Block time.Duration
+	// Extractors is how wide the extract pool was, and it is 0 on a run that did
+	// not render, which is also when Extract and Block are 0.
+	Extractors int
+	// Write is time the workers spent handing captures on to the next stage. It
+	// is normally close to nothing, and when it is not, the stage after them has
+	// fallen behind the pool and the queue between them has backed up.
 	Write time.Duration
 	// Sink is the writer goroutines' own time, summed the same way the worker
 	// phases are. It is not part of Busy and not part of the pool, and it is
@@ -124,6 +137,9 @@ type RecrawlTiming struct {
 	// whose sink is the ceiling and whose workers are queueing behind memory
 	// rather than behind the network. Both are zero on a run with no sink.
 	QueueCap, QueueHigh int64
+	// RenderCap and RenderHigh are the same pair for what sits between the fetch
+	// pool and the extract pool, and are 0 on a run that did not render.
+	RenderCap, RenderHigh int64
 
 	// Wall is how long the run took and Workers is how wide the pool was. The
 	// two together are the pool's capacity, which is what the phase sums are
@@ -133,8 +149,14 @@ type RecrawlTiming struct {
 }
 
 // Busy is the worker time the phases account for.
+//
+// Extract is not in it any more. It used to be, because rendering happened in
+// the fetch worker and so was genuinely pool time, and it moved to a pool of its
+// own. Leaving it here would report a fetch pool busy with work no fetch worker
+// did, and would do it by adding a share of six goroutines to a share of ninety
+// six.
 func (t RecrawlTiming) Busy() time.Duration {
-	return t.Robots + t.Clock + t.Fetch + t.Extract + t.Write
+	return t.Robots + t.Clock + t.Fetch + t.Write
 }
 
 // Capacity is the worker time the run had available.
@@ -171,8 +193,27 @@ func (t RecrawlTiming) Line() string {
 	}
 	pct := func(d time.Duration) float64 { return 100 * float64(d) / float64(cap) }
 	return fmt.Sprintf(
-		"worker time: robots %.0f%%, host clock %.0f%%, fetching %.0f%%, extracting %.0f%%, queueing to write %.0f%%, idle %.0f%% of %d workers, with %s",
-		pct(t.Robots), pct(t.Clock), pct(t.Fetch), pct(t.Extract), pct(t.Write), pct(t.Idle()), t.Workers, t.writerLine())
+		"worker time: robots %.0f%%, host clock %.0f%%, fetching %.0f%%, handing on %.0f%%, idle %.0f%% of %d workers, with %s",
+		pct(t.Robots), pct(t.Clock), pct(t.Fetch), pct(t.Write), pct(t.Idle()), t.Workers, t.writerLine())
+}
+
+// ExtractLine is what the extract pool says about itself.
+//
+// It is a line of its own for the same reason the feeder has one: its shares are
+// against its own width times the wall clock and not against the fetch pool's,
+// and the whole point of splitting the pools was to stop those two numbers being
+// added together. Busy near the whole pool is an extract pool that is the
+// constraint and wants more of the machine. Blocked large is an extract pool
+// that is keeping up and queueing behind the writers, which is what CCRAWL_
+// WRITERS is for and not what a wider extract pool is for. Both small is a pool
+// with room to spare, and then the fetch line is the one to read.
+func (t RecrawlTiming) ExtractLine() string {
+	if t.Extractors <= 0 || t.Wall <= 0 {
+		return "extract pool: not running, the run was not rendering"
+	}
+	cap := time.Duration(t.Extractors) * t.Wall
+	return fmt.Sprintf("extract pool: %d wide, rendering %.0f%% of it, waiting for the sink %.0f%%, idle %.0f%%",
+		t.Extractors, share(t.Extract, cap), share(t.Block, cap), share(max(cap-t.Extract-t.Block, 0), cap))
 }
 
 // writerLine is the sink half of the timing line, said in whichever way is
@@ -221,12 +262,22 @@ func (t RecrawlTiming) FeedLine() string {
 // two numbers worth printing about a bound are the bound and the peak, because
 // the peak alone does not say whether the run was held back and the bound alone
 // does not say whether it mattered.
+// A run that renders has two of these bounds rather than one, since it has two
+// queues, and they are said in one line because they are halves of the same
+// promise: what --queue-mb buys is split between them.
 func (t RecrawlTiming) QueueLine() string {
 	if t.QueueCap <= 0 {
 		return "write queue: unbounded"
 	}
-	return fmt.Sprintf("write queue: %s bound, %s at its highest, %.0f%% of the bound",
-		humanBytes(t.QueueCap), humanBytes(t.QueueHigh), 100*float64(t.QueueHigh)/float64(t.QueueCap))
+	bound := func(cap, high int64) string {
+		return fmt.Sprintf("%s bound, %s at its highest, %.0f%% of the bound",
+			humanBytes(cap), humanBytes(high), 100*float64(high)/float64(cap))
+	}
+	if t.RenderCap <= 0 {
+		return "write queue: " + bound(t.QueueCap, t.QueueHigh)
+	}
+	return fmt.Sprintf("extract queue: %s, write queue: %s",
+		bound(t.RenderCap, t.RenderHigh), bound(t.QueueCap, t.QueueHigh))
 }
 
 // share is one duration as a percentage of another, and zero when there is
@@ -255,6 +306,7 @@ func (r *Recrawler) Timing() RecrawlTiming {
 		Clock:   time.Duration(r.timers.clock.Load()),
 		Fetch:   time.Duration(r.timers.fetch.Load()),
 		Extract: time.Duration(r.timers.extract.Load()),
+		Block:   time.Duration(r.timers.block.Load()),
 		Write:   time.Duration(r.timers.write.Load()),
 		Sink:    time.Duration(r.timers.sink.Load()),
 		Items:   r.timers.items.Load(),
@@ -267,6 +319,10 @@ func (r *Recrawler) Timing() RecrawlTiming {
 	}
 	if r.gate != nil {
 		t.QueueCap, t.QueueHigh = r.gate.stats()
+	}
+	if r.rgate != nil {
+		t.RenderCap, t.RenderHigh = r.rgate.stats()
+		t.Extractors = r.extractors()
 	}
 	switch {
 	case r.timers.wall.Load() > 0:

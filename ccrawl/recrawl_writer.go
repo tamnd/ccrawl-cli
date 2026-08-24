@@ -52,7 +52,7 @@ type writeJob struct {
 // One goroutine per part of the sink, and one queue each, so a part that is slow
 // to encode holds up its own file and not the others. A plain sink is one part
 // and behaves exactly as it did before.
-func (r *Recrawler) startWriter(fl *flight, errs chan<- error, stop func()) {
+func (r *Recrawler) startWriter(fl *flight, errs chan<- error, stop func(), budget int64) {
 	if r.w == nil {
 		return
 	}
@@ -72,11 +72,9 @@ func (r *Recrawler) startWriter(fl *flight, errs chan<- error, stop func()) {
 	// handoff, so the gate is what a run should be tuned with. Both are kept:
 	// the channel still has to be long enough that a burst of tiny pages does
 	// not queue behind itself for no reason, and the gate does not care how many
-	// jobs its bytes are spread across.
-	budget := r.cfg.QueueBytes
-	if budget <= 0 {
-		budget = DefaultQueueBytes
-	}
+	// jobs its bytes are spread across. The budget is passed in rather than read
+	// from the config because a rendering run splits it with the extract queue,
+	// and the split belongs where both halves are visible.
 	r.gate = newByteGate(budget)
 	r.wq = make([]chan writeJob, n)
 	r.wdone = make(chan struct{})
@@ -194,6 +192,11 @@ const maxWriters = 16
 // --batch 2000 --workers 256 it is a fifth. Replaying is the safe direction,
 // costing duplicate rows rather than missing ones, which is the trade the
 // checkpoint is built around.
+//
+// The extract pool adds its own slots to that, since a row waiting to be
+// rendered is fetched and not yet retired, exactly like one waiting to be
+// written. It is a slot per renderer in the channel and one more in each
+// renderer's hand, and it is bounded by the fetch width because the pool is.
 func (c RecrawlConfig) replayBound() int {
-	return c.Batch + 2*c.Workers + min(c.Workers, writeQueueDepth)
+	return c.Batch + 2*c.Workers + min(c.Workers, writeQueueDepth) + 2*c.extractors()
 }
