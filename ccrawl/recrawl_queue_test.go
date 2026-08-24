@@ -133,18 +133,30 @@ func TestRecrawlHoldsTheQueueToItsBound(t *testing.T) {
 		t.Fatalf("the run fetched %d pages of %d, so back pressure cost it work", stats.Fetched, len(want))
 	}
 
+	// A rendering run holds bytes in two queues rather than one, and what
+	// --queue-mb promised is the pair of them. So the bound to check is the sum:
+	// if the split ever stopped dividing the budget and started handing the whole
+	// figure to each stage, the run would quietly cost twice what it said and no
+	// single line would be wrong.
 	tm := r.Timing()
-	if tm.QueueCap != 256 {
-		t.Fatalf("the run reports a bound of %d and was given 256", tm.QueueCap)
+	if tm.QueueCap+tm.RenderCap != 256 {
+		t.Fatalf("the run was given 256 bytes and spread them over a %d byte write queue and a %d byte extract queue",
+			tm.QueueCap, tm.RenderCap)
 	}
-	if tm.QueueHigh <= 0 {
-		t.Fatal("the run wrote 60 pages through the queue and reports never having held anything in it")
+	if tm.RenderCap <= 0 {
+		t.Fatal("the run rendered every page and reports no bound on the queue it rendered them through")
+	}
+	if tm.QueueHigh <= 0 || tm.RenderHigh <= 0 {
+		t.Fatalf("the run wrote 60 pages through both queues and reports peaks of %d and %d", tm.RenderHigh, tm.QueueHigh)
 	}
 	if tm.QueueHigh > tm.QueueCap {
-		t.Fatalf("the run held %d bytes against a bound of %d", tm.QueueHigh, tm.QueueCap)
+		t.Fatalf("the run held %d bytes against a write bound of %d", tm.QueueHigh, tm.QueueCap)
 	}
-	if line := tm.QueueLine(); !strings.Contains(line, "bound") {
-		t.Fatalf("the queue line reads %q", line)
+	if tm.RenderHigh > tm.RenderCap {
+		t.Fatalf("the run held %d bytes against an extract bound of %d", tm.RenderHigh, tm.RenderCap)
+	}
+	if line := tm.QueueLine(); !strings.Contains(line, "extract queue") || !strings.Contains(line, "write queue") {
+		t.Fatalf("the queue line of a rendering run reads %q", line)
 	}
 }
 

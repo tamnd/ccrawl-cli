@@ -21,29 +21,30 @@ func registerRecrawl(app *kit.App) {
 // ── recrawl run ───────────────────────────────────────────────────────────────
 
 type recrawlRunIn struct {
-	App       *App          `kit:"inject"`
-	From      string        `kit:"flag" help:"published dataset to recrawl: domains, urls, or a repo ID"`
-	Dir       string        `kit:"flag" help:"directory of parts inside the dataset, e.g. data/cc-main-2026-apr-may-jun"`
-	Column    string        `kit:"flag" help:"string column holding the work: domain or url"`
-	Out       string        `kit:"flag" help:"directory to write WARC files into (empty fetches without archiving)"`
-	State     string        `kit:"flag" help:"checkpoint file, so a killed run resumes where it stopped"`
-	Delay     time.Duration `kit:"flag" default:"1s" help:"minimum spacing between two requests to the same host (0 for none)"`
-	MaxPages  int64         `kit:"flag,name=max-pages" help:"stop after this many fetches (0 = no limit)"`
-	Robots    bool          `kit:"flag" help:"check robots.txt before fetching, off by default on a recrawl"`
-	NoExtract bool          `kit:"flag,name=no-extract" help:"store the body without rendering it to text and Markdown"`
-	Extractor string        `kit:"flag" help:"engine that renders a page to Markdown: h2m, readability, or raw"`
-	Format    string        `kit:"flag" default:"parquet" help:"output format: parquet rows with the body inline, or warc"`
-	ShardSize int64         `kit:"flag,name=shard-size" help:"rotate to a new output shard past this much payload"`
-	Prefix    string        `kit:"flag" help:"file name prefix for the output files"`
-	Writers   int           `kit:"flag" help:"output files open at once, each with its own encoder (default 1)"`
-	Batch     int           `kit:"flag" help:"work items fetched between checkpoints (default 2000)"`
-	QueueMB   int64         `kit:"flag,name=queue-mb" help:"megabytes of finished work that may wait for the sink (default 128)"`
-	Shard     int           `kit:"flag" help:"which partition of the work list this process takes, 0-based"`
-	Shards    int           `kit:"flag" default:"1" help:"how many machines are splitting the work list"`
-	DNS       int           `kit:"flag,name=dns-lookups" help:"how many DNS lookups may be in flight at once (default: an eighth of --workers, 16 to 128)"`
-	RobotsTO  time.Duration `kit:"flag,name=robots-timeout" help:"budget for one host's robots.txt fetch (default 10s)"`
-	ProfDir   string        `kit:"flag,name=profile-dir" help:"write a CPU and a heap profile into this directory (off by default)"`
-	ProfName  string        `kit:"flag,name=profile-name" help:"name the profile files, so two runs can be told apart and diffed"`
+	App        *App          `kit:"inject"`
+	From       string        `kit:"flag" help:"published dataset to recrawl: domains, urls, or a repo ID"`
+	Dir        string        `kit:"flag" help:"directory of parts inside the dataset, e.g. data/cc-main-2026-apr-may-jun"`
+	Column     string        `kit:"flag" help:"string column holding the work: domain or url"`
+	Out        string        `kit:"flag" help:"directory to write WARC files into (empty fetches without archiving)"`
+	State      string        `kit:"flag" help:"checkpoint file, so a killed run resumes where it stopped"`
+	Delay      time.Duration `kit:"flag" default:"1s" help:"minimum spacing between two requests to the same host (0 for none)"`
+	MaxPages   int64         `kit:"flag,name=max-pages" help:"stop after this many fetches (0 = no limit)"`
+	Robots     bool          `kit:"flag" help:"check robots.txt before fetching, off by default on a recrawl"`
+	NoExtract  bool          `kit:"flag,name=no-extract" help:"store the body without rendering it to text and Markdown"`
+	Extractor  string        `kit:"flag" help:"engine that renders a page to Markdown: h2m, readability, or raw"`
+	Extractors int           `kit:"flag" help:"how wide the extract pool is, separately from --workers (default the core count)"`
+	Format     string        `kit:"flag" default:"parquet" help:"output format: parquet rows with the body inline, or warc"`
+	ShardSize  int64         `kit:"flag,name=shard-size" help:"rotate to a new output shard past this much payload"`
+	Prefix     string        `kit:"flag" help:"file name prefix for the output files"`
+	Writers    int           `kit:"flag" help:"output files open at once, each with its own encoder (default 1)"`
+	Batch      int           `kit:"flag" help:"work items fetched between checkpoints (default 2000)"`
+	QueueMB    int64         `kit:"flag,name=queue-mb" help:"megabytes of finished work that may wait for the sink (default 128)"`
+	Shard      int           `kit:"flag" help:"which partition of the work list this process takes, 0-based"`
+	Shards     int           `kit:"flag" default:"1" help:"how many machines are splitting the work list"`
+	DNS        int           `kit:"flag,name=dns-lookups" help:"how many DNS lookups may be in flight at once (default: an eighth of --workers, 16 to 128)"`
+	RobotsTO   time.Duration `kit:"flag,name=robots-timeout" help:"budget for one host's robots.txt fetch (default 10s)"`
+	ProfDir    string        `kit:"flag,name=profile-dir" help:"write a CPU and a heap profile into this directory (off by default)"`
+	ProfName   string        `kit:"flag,name=profile-name" help:"name the profile files, so two runs can be told apart and diffed"`
 }
 
 // datasetShorthand maps the two names anybody running the fleet will type onto
@@ -175,6 +176,9 @@ Examples:
 		// wide pool ends up once the sink and not the network is the slowest
 		// thing in the run. The parts rotate together, so the checkpoint moves at
 		// the same rate whatever this is.
+		if in.Extractors > 0 {
+			cfg.Extractors = in.Extractors
+		}
 		if in.Writers > 0 {
 			cfg.Writers = in.Writers
 		}
@@ -261,6 +265,12 @@ Examples:
 		fmt.Fprintf(os.Stderr, "recrawl run: %.1f pages a second, %s an item, %s\n",
 			t.Rate(stats.Fetched), t.PerItem().Round(time.Millisecond), t.Line())
 		fmt.Fprintln(os.Stderr, "recrawl run: "+t.FeedLine())
+		// Only on a run that had one. A line saying the extract pool did nothing
+		// is noise on every WARC run and every --no-extract probe, and those are
+		// most of the runs anybody reads this output for.
+		if t.Extractors > 0 {
+			fmt.Fprintln(os.Stderr, "recrawl run: "+t.ExtractLine())
+		}
 		fmt.Fprintln(os.Stderr, "recrawl run: "+t.QueueLine())
 		if profLine != "" {
 			fmt.Fprintln(os.Stderr, "recrawl run: "+profLine)

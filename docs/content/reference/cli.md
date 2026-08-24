@@ -951,6 +951,7 @@ ccrawl recrawl run --from open-index/ccrawl-domains --column domain --format war
 | `--robots` | Check robots.txt before fetching, off by default on a recrawl |
 | `--no-extract` | Store the body without rendering it to text and Markdown |
 | `--extractor` | Engine that renders a page to Markdown: `h2m`, `readability`, or `raw`, default `h2m` |
+| `--extractors` | How wide the extract pool is, separately from `--workers`, default the core count |
 | `--shard-size` | Rotate to a new output shard past this much payload |
 | `--prefix` | File name prefix for the output files |
 | `--writers` | Output files open at once, each with its own encoder, default `1` |
@@ -1006,11 +1007,21 @@ Measured on the live domain list on a loaded box, where the writer was busy 88 p
 Measured on the same box two hours later, where the writer was busy 65 percent, the same change was worth six percent, which is noise.
 That is the flag working correctly in both cases: it buys back time the writer was spending waiting, and a writer that was not waiting has none to give back.
 
+`--extractors` sets the width of the extract pool, which is a separate pool from the fetch workers and answers to a different limit.
+Fetching waits on the far end, so it wants to be hundreds wide and costs almost nothing while it waits, and rendering waits on nothing at all.
+Rendering used to happen in the fetch worker, which was right while the pool was narrow and stopped being right as it widened: measured on server2 at 96 workers, a run reported fetching at 44 percent of the pool and extracting at 27, which is 27 percent of ninety six workers doing a job six cores can do.
+The default is four times the core count, clamped to `--workers`.
+The core count is the obvious answer and it was measured and it is wrong: on server2 the same run went 32.5 pages a second at 6 extractors, 35.2 at 12 and 40.3 at 24, because these are shared machines and our runnable goroutines are what win a share of the cores against the other tenants.
+The clamp to `--workers` is there because a pool that can render faster than the run can fetch is spare capacity by definition.
+The end of a run prints what the pool did with itself, as a share of its own width times the wall clock rather than of the fetch pool's, and the three shares in it are the three answers: rendering near the whole pool wants more of the machine, waiting for the sink wants `--writers`, and idle means the fetch line is the one to read.
+A run writing WARC or given `--no-extract` has no extract pool at all, and prints no line about one.
+
 `--queue-mb` bounds how much finished work may be waiting for the sink, counted as the bodies and the rendered columns it is holding.
 It is in megabytes because that is the unit the machine's free memory is read in, and it is what the run is promising about its own memory between the pool and the disk.
 The bound used to be a count of items and a count cannot do the job, since a body on this corpus runs from a kilobyte to the 10 MB cap and the same 256 items is 76 MB on an average stretch and 2.5 GB on a bad one.
 A run at 288 workers and 6 writers reached 3.6 GB resident on a box with 2 GB free and was killed for it, having been told nothing about a limit it was nowhere near in items.
 The end of a run prints the bound next to the most that was ever held against it, and the pair is what makes either number readable: a peak well under the bound means the queue never made a worker wait, and a peak sitting on the bound means the sink is the ceiling, which `--writers` is for and a larger queue is not.
+A run that renders has two queues rather than one, since there are two stages between the fetch and the disk, and the budget is split between them: what the flag promises is what the run holds in total, and giving each stage the whole figure would cost twice what it said.
 
 `--profile-dir` writes a CPU profile and a heap profile for the run, and `--profile-name` decides what they are called.
 The timing line answers which phase of the pool held the time, which is the right first question and stops being enough as soon as the answer is a phase rather than a knob.
