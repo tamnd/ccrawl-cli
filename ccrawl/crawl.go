@@ -251,12 +251,60 @@ func readBody(resp *http.Response, maxBody int64) (body []byte, decoded, truncat
 	// a body that happened to be that long. Guessing wrong here means either a
 	// WARC-Truncated on a complete record or, worse, none on a clipped one.
 	var buf bytes.Buffer
+	buf.Grow(bodyHint(resp, decoded))
 	n, err := io.Copy(&buf, io.LimitReader(r, maxBody+1))
 	if n > maxBody {
 		buf.Truncate(int(maxBody))
 		truncated = true
 	}
-	return buf.Bytes(), decoded, truncated, err
+	return rightSize(buf.Bytes()), decoded, truncated, err
+}
+
+// Bodies are held long after they are read, so their slack is held too.
+//
+// A bytes.Buffer grows by doubling, so a body that stops just past a doubling
+// keeps a backing array up to twice its length, and that array is what goes
+// into the row, into the write queue, and into the batch a writer is holding
+// for the encoder. A heap profile of a 96 worker run on server2 put 210 MB in
+// bytes.growSlice, second only to the zstd encoders, and this is the half of it
+// that is nothing but slack.
+
+// bodyHint is how much to reserve before reading, taken from Content-Length.
+//
+// It is capped well under the body cap on purpose. Content-Length is a claim by
+// the far end and a crawl of the open web will be told 10 MB by something that
+// then sends a kilobyte, so reserving what it says would let any host on the
+// list make 96 workers each hold ten megabytes of nothing. Half a megabyte
+// covers the great majority of this corpus, whose average page is 145 KB, and
+// anything larger goes back to doubling from there, which is a couple of steps
+// rather than a dozen.
+//
+// A decoded body is skipped entirely, since Content-Length describes the
+// compressed bytes on the wire and the number it gives is for the wrong thing.
+func bodyHint(resp *http.Response, decoded bool) int {
+	if decoded || resp.ContentLength <= 0 {
+		return 0
+	}
+	return int(min(resp.ContentLength, maxBodyHint))
+}
+
+// maxBodyHint is the most a Content-Length is trusted for up front.
+const maxBodyHint int64 = 512 << 10
+
+// rightSize copies a body whose backing array is much larger than the body.
+//
+// The copy is only worth doing when the slack is worth holding onto, so it is
+// skipped below a threshold: at 32 KB and 96 workers this is a few megabytes,
+// which is not worth a memmove on the fetch path. Above it the body is on its
+// way into a queue and a batch and will sit there for as long as the writer
+// takes, and the copy costs a fraction of the zstd pass that follows it.
+func rightSize(b []byte) []byte {
+	if cap(b)-len(b) < 32<<10 {
+		return b
+	}
+	out := make([]byte, len(b))
+	copy(out, b)
+	return out
 }
 
 // requestHeaderBlock rebuilds the HTTP request as it went out, for the WARC
